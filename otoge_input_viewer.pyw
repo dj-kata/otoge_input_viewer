@@ -26,6 +26,7 @@ from src.update import GitHubUpdater
 from src.count_history import CountHistory
 from src.html_catalog import HtmlCatalogWindow
 from src.html_server import create_html_server
+from src.axis_input import axis_motion_direction
 import traceback
 import urllib
 import webbrowser
@@ -679,15 +680,11 @@ class JoystickWebSocketServer(QMainWindow):
         cached = self.pre_event_axis_cache.get(axis_key)
         if cached and cached[0] == cache_key:
             return cached[1]
-        if axis_key in self.pre_event_axis_val:
-            if event.value > self.pre_event_axis_val[axis_key]:
-                direction = 1
-            elif event.value < self.pre_event_axis_val[axis_key]:
-                direction = 0
-            else:
-                direction = -1
-        else:
-            direction = 1 if event.value >= 0 else 0
+        direction = axis_motion_direction(
+            self.pre_event_axis_val.get(axis_key),
+            event.value,
+            initial_direction=1 if event.value >= 0 else 0,
+        )
         self.pre_event_axis_val[axis_key] = event.value
         self.pre_event_axis_cache[axis_key] = (cache_key, direction)
         return direction
@@ -1073,12 +1070,9 @@ class JoystickWebSocketServer(QMainWindow):
             if self.settings.connected_idx[0] != event.joy:
                 controller_side = 1
         if event.type == pygame.JOYAXISMOTION:
-            out_direction = -1
-            if self.pre_scr_val[event.axis] is not None:
-                if event.value > self.pre_scr_val[event.axis]:
-                    out_direction = 1
-                elif event.value < self.pre_scr_val[event.axis]:
-                    out_direction = 0
+            out_direction = axis_motion_direction(
+                self.pre_scr_val[event.axis], event.value
+            )
             self.pre_scr_val[event.axis] = event.value
             event_data = {
                 "type": "axis",
