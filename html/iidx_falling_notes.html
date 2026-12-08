@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Otoge Input Viewer (IIDX 降下表示)</title>
+    <link rel="stylesheet" type="text/css" href="property.css">
+    <link rel="stylesheet" type="text/css" href="websocket.css">
+    <style>
+        * { box-sizing: border-box; }
+        html, body {
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            overflow: hidden;
+            background: transparent;
+        }
+        #timeline {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+        #connection-warning {
+            position: fixed;
+            z-index: 2;
+            inset: 0;
+            display: grid;
+            place-items: center;
+            color: #ff3030;
+            font: bold 28px sans-serif;
+            text-shadow: 0 1px 3px #000;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="timeline"></canvas>
+    <div id="connection-warning">Not Connected!!</div>
+
+    <script>
+        (() => {
+            "use strict";
+
+            const HEADER_SHOWN_HEIGHT = 44;
+            const START_MARKER_HEIGHT = 6;
+            // 既存のIIDXビューと同じく、最後の皿イベントから150msで入力終了とする。
+            const SCRATCH_RELEASE_MS = 150;
+            const KEY_LANES = ["KEY1", "KEY2", "KEY3", "KEY4", "KEY5", "KEY6", "KEY7"];
+            const BASE_LANES = [
+                { id: "SCR", label: "Scratch", width: 90, color: "#f83800", positive: "#2cc8f0", negative: "#f83800" },
+                { id: "KEY1", label: "1", width: 52, color: "#eeeeee" },
+                { id: "KEY2", label: "2", width: 40, color: "#4488ff" },
+                { id: "KEY3", label: "3", width: 52, color: "#eeeeee" },
+                { id: "KEY4", label: "4", width: 40, color: "#4488ff" },
+                { id: "KEY5", label: "5", width: 52, color: "#eeeeee" },
+                { id: "KEY6", label: "6", width: 40, color: "#4488ff" },
+                { id: "KEY7", label: "7", width: 52, color: "#eeeeee" },
+            ];
+
+            const params = new URLSearchParams(location.search);
+            const requestedPlaySide = params.get("play-side");
+            const playSide = requestedPlaySide === "2P" || requestedPlaySide === "DP"
+                ? requestedPlaySide
+                : "1P";
+            const greenNumber = clampInteger(params.get("green-number"), 100, 9999, 1000);
+            const displayPeriodMs = clampInteger(params.get("display-period-ms"), 100, 60000, 3000);
+            const showHeader = params.get("show-header") !== "0";
+            const headerHeight = showHeader ? HEADER_SHOWN_HEIGHT : 0;
+            const timeWindowMs = greenNumber * 1000 / 600;
+            const canvas = document.getElementById("timeline");
+            const warning = document.getElementById("connection-warning");
+            const context = canvas.getContext("2d");
+            const channels = new Map();
+            let socket = null;
+            let reconnectTimer = null;
+            let canvasWidth = 0;
+            let canvasHeight = 0;
+
+            function clampInteger(raw, minimum, maximum, fallback) {
+                const value = Number.parseInt(raw ?? "", 10);
+                return Number.isFinite(value) ? Math.min(maximum, Math.max(minimum, value)) : fallback;
+            }
+
+            function lanesForSide() {
+                const withChannelIds = (lanes, side) => lanes.map(lane => ({
+                    ...lane,
+                    id: `P${side + 1}_${lane.id}`,
+                    baseId: lane.id,
+                    controllerSide: side,
+                    isScratch: lane.id === "SCR",
+                }));
+                if (playSide === "1P") return BASE_LANES.map(lane => ({
+                    ...lane, baseId: lane.id, isScratch: lane.id === "SCR",
+                }));
+                const scratch = BASE_LANES[0];
+                const lanes2P = [
+                    ...BASE_LANES.slice(1),
+                    { ...scratch, positive: scratch.negative, negative: scratch.positive },
+                ];
+                if (playSide === "2P") return lanes2P.map(lane => ({
+                    ...lane, baseId: lane.id, isScratch: lane.id === "SCR",
+                }));
+                return [
+                    ...withChannelIds(BASE_LANES, 0),
+                    ...withChannelIds(lanes2P, 1),
+                ];
+            }
+
+            function channelId(baseId, event) {
+                if (playSide !== "DP") return baseId;
+                const side = Number(event.controller_side);
+                if (side !== 0 && side !== 1) return null;
+                return `P${side + 1}_${baseId}`;
+            }
+
+            function getChannel(id, kind) {
+                if (!channels.has(id)) channels.set(id, { id, kind, spans: [], lastEventAt: null });
+                return channels.get(id);
+            }
+
+            function activeSpan(channel) {
+                const last = channel.spans[channel.spans.length - 1];
+                return last && last.end === null ? last : null;
+            }
+
+            function closeActiveSpan(channel, endedAt) {
+                const active = activeSpan(channel);
+                if (active) active.end = Math.max(active.start, endedAt);
+            }
+
+            function handleButton(event, now) {
+                const button = Number(event.button);
+                if (!Number.isInteger(button) || button < 0 || button > 6) return;
+                const id = channelId(KEY_LANES[button], event);
+                if (id === null) return;
+                const channel = getChannel(id, "button");
+                if (event.state === "down") {
+                    if (!activeSpan(channel)) channel.spans.push({ start: now, end: null });
+                } else if (event.state === "up") {
+                    closeActiveSpan(channel, now);
+                }
+            }
+
+            function handleScratch(event, now) {
+                const rawDirection = Number(event.direction);
+                // 接続直後や値が変化していない軸イベントは direction=-1 になる。
+                // 実際の回転入力ではないため、降下表示には追加しない。
+                if (rawDirection !== 0 && rawDirection !== 1) return;
+                const id = channelId("SCR", event);
+                if (id === null) return;
+                const channel = getChannel(id, "axis");
+                if (Number(event.value) === 0) {
+                    closeActiveSpan(channel, now);
+                    channel.lastEventAt = now;
+                    return;
+                }
+                const direction = rawDirection === 0 ? -1 : 1;
+                const active = activeSpan(channel);
+                channel.lastEventAt = now;
+                if (active && active.direction === direction) return;
+                closeActiveSpan(channel, now);
+                channel.spans.push({ start: now, end: null, direction });
+            }
+
+            function handleMessage(message) {
+                let items;
+                try {
+                    items = JSON.parse(message.data);
+                } catch (error) {
+                    console.error("Invalid WebSocket message", error);
+                    return;
+                }
+                warning.textContent = "";
+                const now = performance.now();
+                for (const event of Array.isArray(items) ? items : [items]) {
+                    if (event.type === "button") handleButton(event, now);
+                    else if (event.type === "axis") handleScratch(event, now);
+                }
+            }
+
+            function connect() {
+                const styles = getComputedStyle(document.documentElement);
+                const host = styles.getPropertyValue("--host").trim().replace(/["']/g, "") || "localhost";
+                const port = styles.getPropertyValue("--port").trim() || "8765";
+                socket = new WebSocket(`ws://${host}:${port}`);
+                socket.onmessage = handleMessage;
+                socket.onclose = () => {
+                    socket = null;
+                    warning.textContent = "Not Connected!!";
+                    clearTimeout(reconnectTimer);
+                    reconnectTimer = setTimeout(connect, 1000);
+                };
+            }
+
+            function resizeCanvas() {
+                const ratio = window.devicePixelRatio || 1;
+                canvasWidth = Math.max(1, canvas.clientWidth);
+                canvasHeight = Math.max(1, canvas.clientHeight);
+                const pixelWidth = Math.round(canvasWidth * ratio);
+                const pixelHeight = Math.round(canvasHeight * ratio);
+                if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+                    canvas.width = pixelWidth;
+                    canvas.height = pixelHeight;
+                    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+                }
+            }
+
+            function spanColor(lane, span) {
+                if (!lane.isScratch) return lane.color;
+                return span.direction > 0 ? lane.positive : lane.negative;
+            }
+
+            function closeIdleScratch(now) {
+                for (const channel of channels.values()) {
+                    if (channel.kind !== "axis" || channel.lastEventAt === null) continue;
+                    const active = activeSpan(channel);
+                    if (active && now - channel.lastEventAt >= SCRATCH_RELEASE_MS) {
+                        active.end = channel.lastEventAt + SCRATCH_RELEASE_MS;
+                    }
+                }
+            }
+
+            function removeExpiredSpans(now) {
+                const cutoff = now - displayPeriodMs;
+                for (const channel of channels.values()) {
+                    while (channel.spans.length > 0) {
+                        const first = channel.spans[0];
+                        if (first.end === null || first.end >= cutoff) break;
+                        channel.spans.shift();
+                    }
+                }
+            }
+
+            function draw(now) {
+                resizeCanvas();
+                closeIdleScratch(now);
+                removeExpiredSpans(now);
+
+                context.clearRect(0, 0, canvasWidth, canvasHeight);
+                context.fillStyle = "#111111";
+                context.fillRect(0, 0, canvasWidth, canvasHeight);
+                context.fillStyle = "#222222";
+                context.fillRect(0, 0, canvasWidth, headerHeight);
+
+                const lanes = lanesForSide();
+                const laneTotal = lanes.reduce((sum, lane) => sum + lane.width, 0);
+                const widthScale = canvasWidth / laneTotal;
+                const bodyBottom = canvasHeight - 1;
+                const bodyHeight = Math.max(1, bodyBottom - headerHeight);
+                const timeToY = time => headerHeight + (now - time) / timeWindowMs * bodyHeight;
+                let x = 0;
+
+                for (const lane of lanes) {
+                    const laneWidth = lane.width * widthScale;
+                    const channel = channels.get(lane.id);
+                    const padding = Math.max(2, Math.floor(laneWidth * 0.06));
+                    const noteX = x + padding;
+                    const noteWidth = laneWidth - padding * 2;
+
+                    context.strokeStyle = "#333333";
+                    context.lineWidth = 1;
+                    context.beginPath();
+                    context.moveTo(Math.round(x + laneWidth) + 0.5, headerHeight);
+                    context.lineTo(Math.round(x + laneWidth) + 0.5, canvasHeight);
+                    context.stroke();
+                    if (showHeader) {
+                        context.fillStyle = "#cccccc";
+                        context.font = "bold 12px monospace";
+                        context.textAlign = "center";
+                        context.fillText(lane.label, x + laneWidth / 2, 20);
+
+                        if (lane.isScratch) {
+                            const half = (noteWidth - 1) / 2;
+                            context.globalAlpha = 0.22;
+                            context.fillStyle = lane.negative;
+                            context.fillRect(noteX, headerHeight - 9, half, 5);
+                            context.fillStyle = lane.positive;
+                            context.fillRect(noteX + half + 1, headerHeight - 9, half, 5);
+                        } else {
+                            context.globalAlpha = 0.22;
+                            context.fillStyle = lane.color;
+                            context.fillRect(noteX, headerHeight - 9, noteWidth, 5);
+                        }
+                    }
+                    context.globalAlpha = 1;
+
+                    if (channel) {
+                        for (const span of channel.spans) {
+                            const visibleEnd = span.end ?? now;
+                            if (span.end !== null && now - span.end > displayPeriodMs) continue;
+                            const yStart = timeToY(span.start);
+                            const yEnd = timeToY(visibleEnd);
+                            if (yStart < headerHeight || yEnd > bodyBottom) continue;
+                            const color = spanColor(lane, span);
+                            const drawTop = Math.max(headerHeight, yEnd);
+                            const drawBottom = Math.min(bodyBottom, yStart);
+                            const bodyBottomY = Math.min(drawBottom - START_MARKER_HEIGHT, bodyBottom);
+                            if (bodyBottomY > drawTop) {
+                                context.globalAlpha = 0.22;
+                                context.fillStyle = color;
+                                context.fillRect(noteX + 1, drawTop, noteWidth - 2, bodyBottomY - drawTop);
+                                context.globalAlpha = 1;
+                            }
+                            if (yStart > bodyBottom) continue;
+                            const markerTop = Math.max(headerHeight, yStart - START_MARKER_HEIGHT);
+                            context.fillStyle = color;
+                            context.fillRect(noteX, markerTop, noteWidth, yStart - markerTop);
+                        }
+                    }
+                    x += laneWidth;
+                }
+                requestAnimationFrame(draw);
+            }
+
+            window.addEventListener("resize", resizeCanvas);
+            connect();
+            requestAnimationFrame(draw);
+        })();
+    </script>
+</body>
+</html>

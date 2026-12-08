@@ -27,6 +27,7 @@ from src.count_history import CountHistory
 from src.html_catalog import HtmlCatalogWindow
 from src.html_server import create_html_server
 from src.axis_input import axis_motion_direction
+from src.keyboard_input import keyboard_state_transitions
 import traceback
 import urllib
 import webbrowser
@@ -882,14 +883,12 @@ class JoystickWebSocketServer(QMainWindow):
             changed_since_poll = bool(key_state & 0x0001)
             previous = self.keyboard_key_states.get(virtual_key)
             self.keyboard_key_states[virtual_key] = pressed
-            if previous is None or self.key_config_dialog is not None:
+            if self.key_config_dialog is not None:
                 continue
-            if previous != pressed:
-                self.process_mapped_keyboard_event(virtual_key, pressed)
-            elif changed_since_poll:
-                # 20msの監視間隔内で押下・解放された短い入力も取りこぼさない。
-                self.process_mapped_keyboard_event(virtual_key, not pressed)
-                self.process_mapped_keyboard_event(virtual_key, pressed)
+            for transition in keyboard_state_transitions(
+                previous, pressed, changed_since_poll
+            ):
+                self.process_mapped_keyboard_event(virtual_key, transition)
         for virtual_key in set(self.keyboard_key_states) - configured_keys:
             self.keyboard_key_states.pop(virtual_key, None)
 

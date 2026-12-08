@@ -43,6 +43,7 @@ This tool is inspired from [dakendisplay tool](https://rag-oji.com/dakendisplay/
 同梱のHTMLファイルについては以下の通りとなっています。
 |ファイル名|推奨サイズ|内容|
 |-|-|-|
+|html/iidx_falling_notes.html|480×720|IIDXのスクラッチ・鍵盤入力を上から下へ流して表示（カタログでプレイサイド・緑数字・表示期間を設定）|
 |html/iidx_1p.html|700×400|IIDX 1P側|
 |html/iidx_2p.html|700×400|IIDX 2P側|
 |html/iidx_dp.html|1400×400|IIDX DP|
