@@ -34,12 +34,16 @@ class HtmlView:
 
     @property
     def thumbnail_filename(self) -> str:
-        suffix = ".svg" if self.falling_notes_options else ".png"
-        return f"{Path(self.filename).stem}{suffix}"
+        if self.falling_notes_options:
+            return f"{Path(self.filename).stem}_1p.svg"
+        return f"{Path(self.filename).stem}.png"
 
     def thumbnail_filename_for(
-        self, show_labels: bool, stats_view: str = "text"
+        self, show_labels: bool, stats_view: str = "text", play_side: str = "1P"
     ) -> str:
+        if self.falling_notes_options:
+            side = play_side.lower() if play_side in ("1P", "2P", "DP") else "1p"
+            return f"{Path(self.filename).stem}_{side}.svg"
         if self.statistics_options and stats_view == "graph":
             return f"{Path(self.filename).stem}_graph.png"
         if self.width_without_labels is not None and not show_labels:
@@ -402,7 +406,7 @@ class HtmlViewCard(QFrame):
         thumbnail_path = (
             self.html_dir
             / "thumbnails"
-            / self.view.thumbnail_filename_for(show_labels, stats_view)
+            / self.view.thumbnail_filename_for(show_labels, stats_view, self.play_side)
         )
         if not thumbnail_path.exists():
             thumbnail_path = self.html_dir / "thumbnails" / self.view.thumbnail_filename

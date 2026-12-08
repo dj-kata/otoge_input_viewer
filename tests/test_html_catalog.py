@@ -44,6 +44,20 @@ class FallingNotesCatalogTest(unittest.TestCase):
         self.assertEqual(query.queryItemValue("play-side"), "DP")
         self.assertEqual(query.queryItemValue("layer-width"), "960")
 
+    def test_thumbnail_follows_play_side(self):
+        self.assertEqual(
+            self.view.thumbnail_filename_for(True, play_side="1P"),
+            "iidx_falling_notes_1p.svg",
+        )
+        self.assertEqual(
+            self.view.thumbnail_filename_for(True, play_side="2P"),
+            "iidx_falling_notes_2p.svg",
+        )
+        self.assertEqual(
+            self.view.thumbnail_filename_for(True, play_side="DP"),
+            "iidx_falling_notes_dp.svg",
+        )
+
     def test_header_can_be_hidden(self):
         source_url = build_obs_source_url(self.view, 8766, show_header=False)
         query = QUrlQuery(source_url)
