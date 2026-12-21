@@ -841,6 +841,19 @@ class JoystickWebSocketServer(QMainWindow):
             return -1
         return 0
 
+    def dp_slots_for_capture(self):
+        """Resolve the DP pair before hotplug can renumber the current devices."""
+        if self.settings.auto_controller_mode:
+            profiles = self.settings.controller_profiles
+            candidates = [
+                pad for pad, _ in self.devices.values()
+                if profiles.get(pad.profile_id) in (None, playmode.iidx_dp.name)
+            ]
+            selection = automatic_selection(candidates, profiles, self.automatic_dp_slots)
+            if selection is not None:
+                return selection[1]
+        return self.manual_device_slots if self.settings.playmode == playmode.iidx_dp else ()
+
     def event_spec_from_pygame(self, event):
         entry = self.devices.get(getattr(event, "instance_id", None))
         if entry is None:
@@ -864,8 +877,8 @@ class JoystickWebSocketServer(QMainWindow):
                 dp_slots = self.device_slots
             elif device.instance_id in self.automatic_dp_slots:
                 dp_slots = self.automatic_dp_slots
-            elif self.settings.playmode == playmode.iidx_dp:
-                dp_slots = self.manual_device_slots
+            elif self.is_key_config_capturing():
+                dp_slots = self.dp_slots_for_capture()
             else:
                 dp_slots = ()
             if device.instance_id in dp_slots:

@@ -72,6 +72,21 @@ class DPSlotCompatibilityTest(unittest.TestCase):
         self.s.save()
         self.check_sides(self.f.open_window())
 
+    def capture_left_while_sdvx_active(self, w, index):
+        dialog = KeyConfigDialog(w, w.settings, initial_mode=w.active_mode.name)
+        w.key_config_dialog = dialog
+        try:
+            dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData("iidx_dp"))
+            dialog.start_capture("p1_k1")
+            self.tap(w, self.left, index)
+            self.assertIsNone(dialog.capture_target_id)
+            with patch.object(QMessageBox, "information"):
+                dialog.save()
+        finally:
+            w.key_config_dialog = None
+            w.reset_input_state()
+            dialog.deleteLater()
+
     def test_dp_binding_captured_while_sdvx_active_keeps_its_side(self):
         """SDVX使用中にダイアログのモードをDPに切り替え、左1鍵を登録する。"""
         self.s.save()
@@ -81,22 +96,26 @@ class DPSlotCompatibilityTest(unittest.TestCase):
         w.process_input_batch([f.add(2)])
         self.assertEqual(w.active_mode, f.playmode.sdvx)
 
-        dialog = KeyConfigDialog(w, w.settings, initial_mode=w.active_mode.name)
-        w.key_config_dialog = dialog
-        try:
-            dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData("iidx_dp"))
-            dialog.start_capture("p1_k1")
-            self.tap(w, self.left, 0)
-            self.assertIsNone(dialog.capture_target_id)
-            with patch.object(QMessageBox, "information"):
-                dialog.save()
-        finally:
-            w.key_config_dialog = None
-            w.reset_input_state()
-            dialog.deleteLater()
+        self.capture_left_while_sdvx_active(w, 0)
         self.f.devices.pop()
         w.process_input_batch([f.remove(self.sdvx.instance)])
         self.check_sides(w)
+
+    def test_first_dp_binding_before_sdvx_at_index_zero_disconnects(self):
+        """DP未使用のままSDVXで起動し、登録後に先頭のSDVXを外す。"""
+        self.f.devices[:] = [self.sdvx, self.left, self.right]
+        self.s.playmode = f.playmode.iidx_sp
+        self.s.connected_idx = [None, None]
+        self.s.save()
+        w = self.f.open_window()
+        self.assertEqual(w.active_mode, f.playmode.sdvx)
+        self.capture_left_while_sdvx_active(w, 1)
+        self.assertEqual(w.device_slots, (self.sdvx.instance, None))
+        self.f.devices.pop(0)
+        w.process_input_batch([f.remove(self.sdvx.instance)])
+        self.check_sides(w)
+        saved = f.Settings().key_config["iidx_dp"]["p1_k1"]
+        self.assertEqual(saved.get("controller_slot"), 0)
 
 
 if __name__ == "__main__":
