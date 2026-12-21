@@ -126,6 +126,7 @@ class JoystickWebSocketServer(QMainWindow):
         # An automatic mode may temporarily occupy both display slots.
         self.manual_device_slots = (None, None)
         self.automatic_dp_slots = (None, None)
+        self.legacy_dp_source_slots = {}
         self.auto_mode_active = False
         self.pressed_output = {}
         self.application_dir = (
@@ -446,6 +447,8 @@ class JoystickWebSocketServer(QMainWindow):
         dialog.exec()
         with self.input_lock:
             self.key_config_dialog = None
+            if self.active_mode == playmode.iidx_dp:
+                self.remember_legacy_dp_sources(self.device_slots)
             self.reset_input_state()
         dialog.deleteLater()
 
@@ -612,11 +615,37 @@ class JoystickWebSocketServer(QMainWindow):
             self.manual_device_slots = slots
         elif mode == playmode.iidx_dp:
             self.automatic_dp_slots = slots
+        if mode == playmode.iidx_dp:
+            self.remember_legacy_dp_sources(slots)
         if mode_changed:
             self.store_current_mode_counts()
             self.active_mode = mode
             self.switch_counter_mode(mode.name)
         self.controller_display_requested.emit()
+
+    def remember_legacy_dp_sources(self, slots):
+        """Resolve old bindings from two live inputs before one disappears."""
+        if not all(instance in self.devices for instance in slots):
+            return
+        pair = [self.devices[instance][0] for instance in slots]
+        if pair[0].name != pair[1].name:
+            return
+        by_index = {device.index: side for side, device in enumerate(pair)}
+        config = self.settings.key_config.get(playmode.iidx_dp.name, {})
+        for spec in config.values():
+            if not spec or spec.get("controller_slot") in (0, 1):
+                continue
+            if spec.get("controller_name") != pair[0].name:
+                continue
+            guid = spec.get("controller_guid")
+            # An old name-only assignment is ambiguous on names alone; an
+            # assignment with a GUID needs a slot only for an identical model.
+            if guid is not None and not all(device.profile_id[0] == guid for device in pair):
+                continue
+            side = by_index.get(spec.get("controller_id"))
+            if side is not None:
+                key = (guid, *spec_key(spec))
+                self.legacy_dp_source_slots.setdefault(key, side)
 
     def reset_input_state(self):
         # Release old inputs without counting them or treating them as real release times.
@@ -831,8 +860,16 @@ class JoystickWebSocketServer(QMainWindow):
             spec["controller_guid"] = device.profile_id[0]
             spec["unique_name"] = self.device_names[device.name] == 1
             spec["unique_model"] = self.device_models[device.profile_id] == 1
-            if self.active_mode == playmode.iidx_dp and device.instance_id in self.device_slots:
-                spec["controller_slot"] = self.device_slots.index(device.instance_id)
+            if self.active_mode == playmode.iidx_dp:
+                dp_slots = self.device_slots
+            elif device.instance_id in self.automatic_dp_slots:
+                dp_slots = self.automatic_dp_slots
+            elif self.settings.playmode == playmode.iidx_dp:
+                dp_slots = self.manual_device_slots
+            else:
+                dp_slots = ()
+            if device.instance_id in dp_slots:
+                spec["controller_slot"] = dp_slots.index(device.instance_id)
         return spec
 
     def is_key_config_capturing(self):
@@ -1050,12 +1087,14 @@ class JoystickWebSocketServer(QMainWindow):
             match_slot = not spec["unique_model"] or len(same_name_indices) > 1
         matched_targets = []
         for target_id, registered_spec, target in entries:
-            # A saved DP slot is authoritative even when only one model
-            # instance remains. Use ambiguity heuristics only for older maps.
-            slot = target["controller_side"] if (
-                match_slot or self.active_mode == playmode.iidx_dp
-                and registered_spec.get("controller_slot") in (0, 1)
-            ) else None
+            slot = None
+            if self.active_mode == playmode.iidx_dp:
+                slot = registered_spec.get("controller_slot")
+                if slot not in (0, 1):
+                    key = (registered_spec.get("controller_guid"), *spec_key(registered_spec))
+                    slot = self.legacy_dp_source_slots.get(key)
+                    if slot is None and match_slot:
+                        slot = target["controller_side"]
             if spec_matches(registered_spec, spec, dp_slot=slot) or (
                 target["kind"] == "button"
                 and registered_spec.get("event_type") == "axis"

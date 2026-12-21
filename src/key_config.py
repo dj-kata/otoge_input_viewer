@@ -142,7 +142,7 @@ def same_physical_control(registered_spec, event_spec, *, dp_slot=None):
     if dp_slot is not None:
         # An SDL model may be shared by both slots. Instance-to-slot routing,
         # not the transient index or remaining model count, distinguishes them.
-        return event_spec.get("controller_slot") == registered_spec.get("controller_slot", dp_slot)
+        return event_spec.get("controller_slot") == dp_slot
     if guid is not None:
         if event_spec.get("unique_model"):
             return True
@@ -337,6 +337,8 @@ class KeyConfigDialog(QDialog):
         mode_name = self.current_mode_name()
         target = next((item for item in target_definitions(mode_name) if item["id"] == self.capture_target_id), None)
         spec = copy.deepcopy(spec)
+        if mode_name != "iidx_dp":
+            spec.pop("controller_slot", None)
         invert_checked = bool((self.key_config[mode_name].get(self.capture_target_id) or {}).get("invert_axis", False))
         if self.capture_target_id in self.invert_checks:
             invert_checked = self.invert_checks[self.capture_target_id].isChecked()
