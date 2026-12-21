@@ -261,6 +261,55 @@ class ControllerProfilesTest(unittest.TestCase):
         scan.assert_not_called()
         self.assertEqual(window.today_keys, 1)
 
+    def test_missing_manual_dp_device_does_not_reuse_its_index(self):
+        settings = Settings()
+        settings.playmode = playmode.iidx_dp
+        settings.connected_idx = [0, 1]
+        sdvx = Pad(42, "SDVX", "ee00")
+        settings.controller_profiles = {(sdvx.guid, sdvx.name): "sdvx"}
+        settings.save()
+        self.devices[:] = [self.a, self.b]
+        window = self.open_window()
+        window.change_joystick(0)
+        self.assertEqual(window.device_slots, (21, 11))
+        self.devices.append(sdvx)
+        window.process_input_batch([add(2)])
+        self.assertEqual(window.active_mode, playmode.sdvx)
+        self.devices[:] = [self.b, self.a]
+        window.process_input_batch([remove(42)])
+        self.assertEqual(window.device_slots, (21, 11))
+        self.devices.append(sdvx)
+        window.process_input_batch([add(2)])
+        spare = Pad(29, "Spare", "ffbb")
+        self.devices[:] = [spare, self.a, sdvx]
+        window.process_input_batch([remove(21), add(0)])
+        self.devices.pop()
+        window.process_input_batch([remove(42)])
+        self.assertEqual(window.device_slots, (None, 11))
+
+    def test_unplug_without_up_preserves_other_device_and_keyboard_holds(self):
+        self.devices[:] = [self.a, self.b]
+        window = self.open_window()
+        window.settings.key_config = {"iidx_sp": {
+            "k1": {"controller_name": self.b.name, "controller_id": 1, "event_type": "button", "control_id": 7},
+            "scr_up": {"controller_name": self.b.name, "controller_id": 1, "event_type": "button", "control_id": 8},
+            "scr_down": {"event_type": "keyboard", "control_id": 65},
+            "k3": {"event_type": "keyboard", "control_id": 66},
+        }}
+        window.process_input_batch([button(11, 0, 1), button(21, 1, 7), button(21, 1, 8)])
+        window.process_mapped_keyboard_event(65, True)
+        window.process_mapped_keyboard_event(66, True)
+        counts = (window.today_keys, window.today_others)
+        self.devices.pop()
+        window.process_input_batch([remove(21)])
+        ups = [e for e in window.event_queue.queue if e["type"] == "button" and e["state"] == "up"]
+        self.assertEqual([(e["controller_side"], e["button"]) for e in ups], [(0, 0)])
+        self.assertFalse(any(e.get("state") == "up" for e in window.calc_queue.queue))
+        self.assertEqual(window.pressed_output.keys(), {(0, 1), (0, 2)})
+        self.assertEqual(len(window.held_axis_button_events), 1)
+        self.assertEqual(next(iter(window.held_axis_button_events))[0], ("keyboard", 65))
+        self.assertEqual((window.today_keys, window.today_others), counts)
+
     def test_old_settings_preserve_modes_and_mappings(self):
         old = Settings.__new__(Settings)
         old.playmode = playmode.iidx_dp

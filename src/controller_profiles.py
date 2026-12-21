@@ -23,16 +23,28 @@ def automatic_selection(devices, profiles, selected, preferred=None):
         device = by_id.get(instance)
         if device is None or not (mode := profiles.get(device.profile_id)):
             continue
-        secondary = None
-        if mode == "iidx_dp":
-            for candidate_id in [*selected, *by_id]:
-                candidate = by_id.get(candidate_id)
-                if candidate is not None and candidate_id != instance:
-                    if profiles.get(candidate.profile_id) in (None, mode):
-                        secondary = candidate_id
-                        break
-        # Don't swap DP sides simply because the other DP controller reconnected.
-        if mode == "iidx_dp" and (instance == selected[1] or (secondary is not None and secondary == selected[0])):
-            return mode, (secondary, instance)
-        return mode, (instance, secondary)
+        if mode != "iidx_dp":
+            return mode, (instance, None)
+
+        # Retain the sides of surviving registered pads. Fill gaps with other
+        # registered pads before using any unregistered fallback, even if that
+        # fallback is already occupying a slot.
+        registered = {
+            candidate_id for candidate_id, candidate in by_id.items()
+            if profiles.get(candidate.profile_id) == mode
+        }
+        slots = [candidate if candidate in registered else None for candidate in selected]
+        candidates = [instance, *by_id]
+        for eligible in (registered, {
+            candidate_id for candidate_id, candidate in by_id.items()
+            if candidate.profile_id not in profiles
+        }):
+            for index, current in enumerate(slots):
+                if current is None:
+                    slots[index] = next(
+                        (candidate for candidate in [selected[index], *candidates]
+                         if candidate in eligible and candidate not in slots),
+                        None,
+                    )
+        return mode, tuple(slots)
     return None

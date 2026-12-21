@@ -102,7 +102,6 @@ class JoystickWebSocketServer(QMainWindow):
         # スクラッチ判定用
         self.pre_scr_val = [None, None]
         self.pre_scr_direction = [-1, -1]
-        self.pre_mapped_axis_val = {}
         self.pre_mapped_axis_direction = {}
         self.pre_event_axis_val = {}
         self.pre_event_axis_cache = {}
@@ -124,8 +123,10 @@ class JoystickWebSocketServer(QMainWindow):
         self.device_names = Counter()
         self.device_models = Counter()
         self.device_slots = (None, None)
+        # An automatic mode may temporarily occupy both display slots.
+        self.manual_device_slots = (None, None)
         self.auto_mode_active = False
-        self.pressed_output = set()
+        self.pressed_output = {}
         self.application_dir = (
             Path(sys.executable).resolve().parent
             if getattr(sys, "frozen", False)
@@ -511,13 +512,18 @@ class JoystickWebSocketServer(QMainWindow):
                 # A DP secondary must not override the primary's registered mode.
                 self.apply_controller_selection(self.active_mode, slots, automatic=True)
             else:
+                if self.auto_mode_active:
+                    slots = list(self.manual_device_slots)
+                    if choice == slots[1 - controller_pos]:
+                        slots[1 - controller_pos] = slots[controller_pos]
+                    slots[controller_pos] = choice
                 self.apply_controller_selection(self.settings.playmode, slots)
                 self.settings.connected_idx = [
                     self.devices[instance][0].index if instance in self.devices else None
                     for instance in self.device_slots
                 ]
 
-    def refresh_controllers(self, preferred_index=None, startup=False):
+    def refresh_controllers(self, added_indices=(), startup=False):
         """Enumerate on startup/hotplug only; incoming events use SDL instance IDs."""
         previous = self.devices
         devices = {}
@@ -532,6 +538,7 @@ class JoystickWebSocketServer(QMainWindow):
         self.device_names = Counter(device.name for device, _ in devices.values())
         self.device_models = Counter(device.profile_id for device, _ in devices.values())
         for instance in previous.keys() - devices.keys():
+            self.release_disconnected_input(instance)
             try:
                 previous[instance][1].quit()
             except pygame.error:
@@ -539,17 +546,25 @@ class JoystickWebSocketServer(QMainWindow):
         if not startup and previous.keys() == devices.keys():
             return  # pygame also queues add events for devices already enumerated at startup
         new_ids = devices.keys() - previous.keys()
-        preferred = next(
-            (device.instance_id for device, _ in devices.values()
-             if device.index == preferred_index and device.instance_id in new_ids),
-            None,
+        registered_additions = {
+            device.index: instance for instance, (device, _) in devices.items()
+            if instance in new_ids and device.profile_id in self.settings.controller_profiles
+        }
+        preferred = None if startup else next(
+            (registered_additions[index] for index in added_indices if index in registered_additions),
+            next(reversed(registered_additions.values()), None),
         )
-        if not startup and preferred is None:
-            preferred = next((instance for instance in reversed(devices) if instance in new_ids), None)
         self.select_controllers(preferred=preferred, startup=startup)
 
     def select_controllers(self, preferred=None, startup=False):
         devices = [device for device, _ in self.devices.values()]
+        if startup:
+            by_index = {device.index: device.instance_id for device in devices}
+            saved = self.settings.connected_idx
+            self.manual_device_slots = tuple(by_index.get(index) for index in (saved + [None, None])[:2])
+        self.manual_device_slots = tuple(
+            instance if instance in self.devices else None for instance in self.manual_device_slots
+        )
         if self.settings.auto_controller_mode:
             selection = automatic_selection(
                 devices, self.settings.controller_profiles, self.device_slots, preferred
@@ -559,12 +574,7 @@ class JoystickWebSocketServer(QMainWindow):
                 self.apply_controller_selection(playmode[mode], slots, automatic=True)
                 return
         mode = self.settings.playmode
-        if startup:
-            by_index = {device.index: device.instance_id for device in devices}
-            saved = self.settings.connected_idx
-            slots = [by_index.get(index) for index in (saved + [None, None])[:2]]
-        else:
-            slots = [instance if instance in self.devices else None for instance in self.device_slots]
+        slots = list(self.manual_device_slots)
         if slots[0] is None and (mode != playmode.iidx_dp or slots[1] is None):
             slots[0] = next(iter(self.devices), None)
         self.apply_controller_selection(mode, slots)
@@ -579,6 +589,8 @@ class JoystickWebSocketServer(QMainWindow):
             self.reset_input_state()
         self.device_slots = slots
         self.auto_mode_active = automatic
+        if not automatic:
+            self.manual_device_slots = slots
         if mode_changed:
             self.store_current_mode_counts()
             self.active_mode = mode
@@ -596,7 +608,6 @@ class JoystickWebSocketServer(QMainWindow):
             self.held_axis_button_events.clear()
         self.pre_scr_val = [None, None]
         self.pre_scr_direction = [-1, -1]
-        self.pre_mapped_axis_val.clear()
         self.pre_mapped_axis_direction.clear()
         self.pre_event_axis_val.clear()
         self.pre_event_axis_cache.clear()
@@ -604,6 +615,28 @@ class JoystickWebSocketServer(QMainWindow):
         self.mapped_button_axis_direction.clear()
         self.keyboard_key_states.clear()
         self.calc_queue.put({"type": "controller_change"})
+
+    def release_disconnected_input(self, instance):
+        """Release a removed device even if SDL's UP events are no longer routable."""
+        for (side, button), owners in tuple(self.pressed_output.items()):
+            if instance not in owners:
+                continue
+            owners.remove(instance)
+            if not owners:
+                del self.pressed_output[(side, button)]
+                self.event_queue.put({"type": "button", "button": button, "state": "up", "controller_side": side})
+                self.calc_queue.put({"type": "cancel_button", "button": button, "controller_side": side})
+        with self.held_axis_button_lock:
+            for hold_key in tuple(self.held_axis_button_events):
+                if hold_key[0] == instance:
+                    self.release_axis_button(hold_key)
+        for cache in (
+            self.pre_mapped_axis_direction, self.pre_event_axis_val, self.pre_event_axis_cache,
+            self.mapped_button_axis_state, self.mapped_button_axis_direction,
+        ):
+            for key in tuple(cache):
+                if key[0] == instance:
+                    del cache[key]
 
     def init_pygame(self):
         """初回起動時のコントローラ初期化処理"""
@@ -647,6 +680,9 @@ class JoystickWebSocketServer(QMainWindow):
             if tmp["type"] == "controller_change":
                 time_last_active.clear()
                 list_last_scratch.clear()
+                continue
+            if tmp["type"] == "cancel_button":
+                time_last_active.pop(tmp["button"] + tmp["controller_side"] * 7, None)
                 continue
             if tmp["type"] == "button":  # 鍵盤
                 key = tmp["button"] + tmp["controller_side"] * 7  # どの鍵盤か
@@ -773,6 +809,8 @@ class JoystickWebSocketServer(QMainWindow):
             spec["controller_guid"] = device.profile_id[0]
             spec["unique_name"] = self.device_names[device.name] == 1
             spec["unique_model"] = self.device_models[device.profile_id] == 1
+            if self.active_mode == playmode.iidx_dp and device.instance_id in self.device_slots:
+                spec["controller_slot"] = self.device_slots.index(device.instance_id)
         return spec
 
     def is_key_config_capturing(self):
@@ -798,17 +836,6 @@ class JoystickWebSocketServer(QMainWindow):
             if spec and target and spec.get("event_type"):
                 ret.append((target_id, spec, target))
         return ret
-
-    def has_axis_button_mapping_for_event(self, event):
-        if event.type != pygame.JOYAXISMOTION:
-            return False
-        spec = self.event_spec_from_pygame(event)
-        return any(
-            target["kind"] == "button"
-            and registered_spec.get("event_type") == "axis"
-            and same_physical_control(registered_spec, spec)
-            for _, registered_spec, target in self.mapped_target_entries()
-        )
 
     def configured_target_ids(self):
         mode_config = getattr(self.settings, "key_config", {}).get(
@@ -877,15 +904,6 @@ class JoystickWebSocketServer(QMainWindow):
                 return bool({"vol_r_up", "vol_r_down"} & configured)
         return False
 
-    def is_mapped_event(self, event):
-        spec = self.event_spec_from_pygame(event)
-        if spec is None:
-            return False
-        return self.has_axis_button_mapping_for_event(event) or any(
-            spec_matches(registered_spec, spec)
-            for _, registered_spec, _ in self.mapped_target_entries()
-        )
-
     def monitor_thread(self):
         """ジョイパッドとPCキーボードの入力イベントを受け取るループ"""
         while not self.monitor_stop.is_set():
@@ -902,12 +920,10 @@ class JoystickWebSocketServer(QMainWindow):
     def process_input_batch(self, events):
         hotplug = (pygame.JOYDEVICEADDED, pygame.JOYDEVICEREMOVED)
         if any(event.type in hotplug for event in events):
-            preferred = next(
-                (event.device_index for event in reversed(events)
-                 if event.type == pygame.JOYDEVICEADDED),
-                None,
+            self.refresh_controllers(
+                event.device_index for event in reversed(events)
+                if event.type == pygame.JOYDEVICEADDED
             )
-            self.refresh_controllers(preferred)
         for event in events:
             instance = getattr(event, "instance_id", None)
             if event.type in hotplug or instance not in self.devices:
@@ -923,9 +939,9 @@ class JoystickWebSocketServer(QMainWindow):
             if self.auto_mode_active and not selected:
                 continue
             has_config = self.has_key_config()
-            if has_config and self.is_mapped_event(event):
-                self.process_mapped_joystick_event(event)
-            elif (
+            if has_config and self.process_mapped_joystick_event(event):
+                continue
+            if (
                 selected
                 and (not has_config or not self.default_target_is_configured(event))
                 and self.is_valid_default_event(event)
@@ -962,16 +978,26 @@ class JoystickWebSocketServer(QMainWindow):
             self.keyboard_key_states.pop(virtual_key, None)
 
     def dispatch_event_data(
-        self, event_data, count_notes=False, count_key=False, count_other=False
+        self, event_data, count_notes=False, count_key=False, count_other=False, *, source=None
     ):
         if count_notes:
             self.increment_counter(count_key=count_key, count_other=count_other)
         if event_data["type"] == "button":
             key = (event_data["controller_side"], event_data["button"])
             if event_data["state"] == "down":
-                self.pressed_output.add(key)
+                owners = self.pressed_output.setdefault(key, set())
+                already_pressed = bool(owners)
+                owners.add(source)
+                if already_pressed:
+                    return
             else:
-                self.pressed_output.discard(key)
+                owners = self.pressed_output.get(key)
+                if not owners or source not in owners:
+                    return
+                owners.remove(source)
+                if owners:
+                    return
+                del self.pressed_output[key]
         self.calc_queue.put(event_data)
         self.event_queue.put(event_data)
 
@@ -986,32 +1012,46 @@ class JoystickWebSocketServer(QMainWindow):
     def process_mapped_joystick_event(self, event):
         spec = self.event_spec_from_pygame(event)
         if spec is None:
-            return
-        matched_targets = [
-            (target_id, registered_spec, target)
-            for target_id, registered_spec, target in self.mapped_target_entries()
-            if spec_matches(registered_spec, spec)
-            or (
+            return False
+        source = event.instance_id
+        entries = self.mapped_target_entries()
+        match_slot = False
+        if self.active_mode == playmode.iidx_dp:
+            same_name_bindings = [
+                registered for _, registered, _ in entries
+                if registered.get("controller_name") == spec["controller_name"]
+                and registered.get("controller_guid") in (None, spec["controller_guid"])
+            ]
+            same_name_indices = {
+                registered.get("controller_id") for registered in same_name_bindings
+            }
+            saved_slots = {
+                registered["controller_slot"] for registered in same_name_bindings
+                if "controller_slot" in registered
+            }
+            match_slot = not spec["unique_model"] or len(same_name_indices) > 1 or len(saved_slots) > 1
+        matched_targets = []
+        for target_id, registered_spec, target in entries:
+            slot = target["controller_side"] if match_slot else None
+            if spec_matches(registered_spec, spec, dp_slot=slot) or (
                 target["kind"] == "button"
                 and registered_spec.get("event_type") == "axis"
-                and same_physical_control(registered_spec, spec)
-            )
-        ]
-        if not matched_targets:
-            return
+                and same_physical_control(registered_spec, spec, dp_slot=slot)
+            ):
+                matched_targets.append((target_id, registered_spec, target))
 
         for target_id, registered_spec, target in matched_targets:
             if target["kind"] == "button":
                 if event.type == pygame.JOYBUTTONDOWN:
                     event_data = target_to_event_data(target, state="down")
                     self.dispatch_event_data(
-                        event_data, count_notes=True, count_key=True
+                        event_data, count_notes=True, count_key=True, source=source
                     )
                 elif event.type == pygame.JOYBUTTONUP:
                     event_data = target_to_event_data(target, state="up")
-                    self.dispatch_event_data(event_data)
+                    self.dispatch_event_data(event_data, source=source)
                 elif event.type == pygame.JOYAXISMOTION:
-                    state_key = (target_id, spec_key(registered_spec))
+                    state_key = (source, target_id, spec_key(registered_spec))
                     sign = spec.get("value_sign", 0)
                     registered_sign = registered_spec.get("value_sign")
                     direction = spec.get("direction")
@@ -1056,24 +1096,15 @@ class JoystickWebSocketServer(QMainWindow):
                         target, state="down" if pressed else "up"
                     )
                     self.dispatch_event_data(
-                        event_data, count_notes=pressed, count_key=pressed
+                        event_data, count_notes=pressed, count_key=pressed, source=source
                     )
             elif target["kind"] == "axis_dir" and event.type == pygame.JOYAXISMOTION:
                 if spec.get("direction") < 0:
                     continue
                 event_data = target_to_event_data(target, value_org=event.value)
-                count_other = target_id != self.pre_mapped_axis_direction.get(
-                    (
-                        registered_spec.get("controller_id"),
-                        registered_spec.get("control_id"),
-                    )
-                )
-                self.pre_mapped_axis_direction[
-                    (
-                        registered_spec.get("controller_id"),
-                        registered_spec.get("control_id"),
-                    )
-                ] = target_id
+                axis_key = (source, event.axis)
+                count_other = target_id != self.pre_mapped_axis_direction.get(axis_key)
+                self.pre_mapped_axis_direction[axis_key] = target_id
                 self.dispatch_event_data(
                     event_data, count_notes=count_other, count_other=count_other
                 )
@@ -1081,19 +1112,24 @@ class JoystickWebSocketServer(QMainWindow):
                 pygame.JOYBUTTONDOWN,
                 pygame.JOYBUTTONUP,
             ):
-                is_down = event.type == pygame.JOYBUTTONDOWN
-                hold_key = (target_id, spec_key(registered_spec))
-                event_data = target_to_event_data(target, value=1 if is_down else 0)
-                with self.held_axis_button_lock:
-                    if is_down:
-                        self.held_axis_button_events[hold_key] = target_to_event_data(
-                            target
-                        )
-                    else:
-                        self.held_axis_button_events.pop(hold_key, None)
-                self.dispatch_event_data(
-                    event_data, count_notes=is_down, count_other=is_down
-                )
+                self.update_axis_button(source, target_id, target, event.type == pygame.JOYBUTTONDOWN)
+        return bool(matched_targets)
+
+    def update_axis_button(self, source, target_id, target, is_down):
+        hold_key = (source, target_id)
+        with self.held_axis_button_lock:
+            if is_down:
+                event_data = target_to_event_data(target)
+                self.held_axis_button_events[hold_key] = event_data
+                self.dispatch_event_data(event_data, count_notes=True, count_other=True)
+            else:
+                self.release_axis_button(hold_key)
+
+    def release_axis_button(self, hold_key):
+        """Called under the repeat lock, so an old nonzero tick cannot follow an up."""
+        event_data = self.held_axis_button_events.pop(hold_key, None)
+        if event_data is not None and event_data not in self.held_axis_button_events.values():
+            self.event_queue.put(dict(event_data, value=0))
 
     def process_mapped_keyboard_event(self, virtual_key, is_down):
         matched_targets = [
@@ -1102,29 +1138,17 @@ class JoystickWebSocketServer(QMainWindow):
             if registered_spec.get("event_type") == "keyboard"
             and registered_spec.get("control_id") == virtual_key
         ]
-        for target_id, registered_spec, target in matched_targets:
+        source = ("keyboard", virtual_key)
+        for target_id, _, target in matched_targets:
             if target["kind"] == "button":
                 event_data = target_to_event_data(
                     target, state="down" if is_down else "up"
                 )
                 self.dispatch_event_data(
-                    event_data, count_notes=is_down, count_key=is_down
+                    event_data, count_notes=is_down, count_key=is_down, source=source
                 )
             elif target["kind"] == "axis_dir":
-                hold_key = (target_id, spec_key(registered_spec))
-                event_data = target_to_event_data(
-                    target, value=1 if is_down else 0
-                )
-                with self.held_axis_button_lock:
-                    if is_down:
-                        self.held_axis_button_events[hold_key] = target_to_event_data(
-                            target
-                        )
-                    else:
-                        self.held_axis_button_events.pop(hold_key, None)
-                self.dispatch_event_data(
-                    event_data, count_notes=is_down, count_other=is_down
-                )
+                self.update_axis_button(source, target_id, target, is_down)
 
     def process_joystick_event(self, event):
         """1つのジョイパッド入力イベントを読み込んでwebsocket出力に変換する。
@@ -1168,7 +1192,7 @@ class JoystickWebSocketServer(QMainWindow):
                 "controller_side": controller_side,
             }
         if event_data:
-            self.dispatch_event_data(event_data)
+            self.dispatch_event_data(event_data, source=event.instance_id)
 
     def reset_counter(self):
         with self.input_lock:

@@ -130,16 +130,20 @@ def spec_key(spec):
     )
 
 
-def same_physical_control(registered_spec, event_spec):
+def same_physical_control(registered_spec, event_spec, *, dp_slot=None):
     if not registered_spec or not event_spec:
         return False
     keys = ("controller_name", "event_type", "control_id")
     if any(registered_spec.get(key) != event_spec.get(key) for key in keys):
         return False
     guid = registered_spec.get("controller_guid")
+    if guid is not None and guid != event_spec.get("controller_guid"):
+        return False
+    if dp_slot is not None:
+        # An SDL model may be shared by both slots. Instance-to-slot routing,
+        # not the transient index or remaining model count, distinguishes them.
+        return event_spec.get("controller_slot") == registered_spec.get("controller_slot", dp_slot)
     if guid is not None:
-        if guid != event_spec.get("controller_guid"):
-            return False
         if event_spec.get("unique_model"):
             return True
     elif registered_spec.get("controller_name") and event_spec.get("unique_name"):
@@ -149,8 +153,8 @@ def same_physical_control(registered_spec, event_spec):
     return registered_spec.get("controller_id") == event_spec.get("controller_id")
 
 
-def spec_matches(registered_spec, event_spec):
-    if not same_physical_control(registered_spec, event_spec):
+def spec_matches(registered_spec, event_spec, *, dp_slot=None):
+    if not same_physical_control(registered_spec, event_spec, dp_slot=dp_slot):
         return False
     direction = registered_spec.get("direction")
     return direction is None or direction == event_spec.get("direction")
