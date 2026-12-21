@@ -100,8 +100,8 @@ class JoystickWebSocketServer(QMainWindow):
         self.mode_display_counts = {}
         self.mode_session_counts = {}
         # スクラッチ判定用
-        self.pre_scr_val = [None, None]
-        self.pre_scr_direction = [-1, -1]
+        self.pre_scr_val = {}
+        self.pre_scr_direction = {}
         self.pre_mapped_axis_direction = {}
         self.pre_event_axis_val = {}
         self.pre_event_axis_cache = {}
@@ -125,6 +125,7 @@ class JoystickWebSocketServer(QMainWindow):
         self.device_slots = (None, None)
         # An automatic mode may temporarily occupy both display slots.
         self.manual_device_slots = (None, None)
+        self.automatic_dp_slots = (None, None)
         self.auto_mode_active = False
         self.pressed_output = {}
         self.application_dir = (
@@ -538,7 +539,7 @@ class JoystickWebSocketServer(QMainWindow):
         self.device_names = Counter(device.name for device, _ in devices.values())
         self.device_models = Counter(device.profile_id for device, _ in devices.values())
         for instance in previous.keys() - devices.keys():
-            self.release_disconnected_input(instance)
+            self.release_controller_input(instance)
             try:
                 previous[instance][1].quit()
             except pygame.error:
@@ -565,9 +566,15 @@ class JoystickWebSocketServer(QMainWindow):
         self.manual_device_slots = tuple(
             instance if instance in self.devices else None for instance in self.manual_device_slots
         )
+        self.automatic_dp_slots = tuple(
+            instance if instance in self.devices else None for instance in self.automatic_dp_slots
+        )
         if self.settings.auto_controller_mode:
             selection = automatic_selection(
-                devices, self.settings.controller_profiles, self.device_slots, preferred
+                devices, self.settings.controller_profiles, self.device_slots, preferred,
+                dp_slots=self.automatic_dp_slots if any(
+                    instance is not None for instance in self.automatic_dp_slots
+                ) else None,
             )
             if selection is not None:
                 mode, slots = selection
@@ -585,12 +592,26 @@ class JoystickWebSocketServer(QMainWindow):
             secondary = None
         slots = (primary, secondary)
         mode_changed = mode != self.active_mode
-        if slots != self.device_slots or mode_changed or self.auto_mode_active != automatic:
+        if mode_changed:
             self.reset_input_state()
+        else:
+            # A device that keeps its side also keeps its held keys, axis
+            # repeat, and release timing. Clear only routes that changed.
+            changed = {
+                instance
+                for old, new in zip(self.device_slots, slots) if old != new
+                for instance in (old, new) if instance is not None
+            }
+            if automatic and not self.auto_mode_active:
+                changed.update(self.devices.keys() - set(slots))
+            for instance in sorted(changed):
+                self.release_controller_input(instance)
         self.device_slots = slots
         self.auto_mode_active = automatic
         if not automatic:
             self.manual_device_slots = slots
+        elif mode == playmode.iidx_dp:
+            self.automatic_dp_slots = slots
         if mode_changed:
             self.store_current_mode_counts()
             self.active_mode = mode
@@ -606,8 +627,8 @@ class JoystickWebSocketServer(QMainWindow):
             for event_data in self.held_axis_button_events.values():
                 self.event_queue.put(dict(event_data, value=0))
             self.held_axis_button_events.clear()
-        self.pre_scr_val = [None, None]
-        self.pre_scr_direction = [-1, -1]
+        self.pre_scr_val.clear()
+        self.pre_scr_direction.clear()
         self.pre_mapped_axis_direction.clear()
         self.pre_event_axis_val.clear()
         self.pre_event_axis_cache.clear()
@@ -616,8 +637,8 @@ class JoystickWebSocketServer(QMainWindow):
         self.keyboard_key_states.clear()
         self.calc_queue.put({"type": "controller_change"})
 
-    def release_disconnected_input(self, instance):
-        """Release a removed device even if SDL's UP events are no longer routable."""
+    def release_controller_input(self, instance):
+        """Release one removed or rerouted device without touching the other side."""
         for (side, button), owners in tuple(self.pressed_output.items()):
             if instance not in owners:
                 continue
@@ -631,6 +652,7 @@ class JoystickWebSocketServer(QMainWindow):
                 if hold_key[0] == instance:
                     self.release_axis_button(hold_key)
         for cache in (
+            self.pre_scr_val, self.pre_scr_direction,
             self.pre_mapped_axis_direction, self.pre_event_axis_val, self.pre_event_axis_cache,
             self.mapped_button_axis_state, self.mapped_button_axis_direction,
         ):
@@ -1025,14 +1047,15 @@ class JoystickWebSocketServer(QMainWindow):
             same_name_indices = {
                 registered.get("controller_id") for registered in same_name_bindings
             }
-            saved_slots = {
-                registered["controller_slot"] for registered in same_name_bindings
-                if "controller_slot" in registered
-            }
-            match_slot = not spec["unique_model"] or len(same_name_indices) > 1 or len(saved_slots) > 1
+            match_slot = not spec["unique_model"] or len(same_name_indices) > 1
         matched_targets = []
         for target_id, registered_spec, target in entries:
-            slot = target["controller_side"] if match_slot else None
+            # A saved DP slot is authoritative even when only one model
+            # instance remains. Use ambiguity heuristics only for older maps.
+            slot = target["controller_side"] if (
+                match_slot or self.active_mode == playmode.iidx_dp
+                and registered_spec.get("controller_slot") in (0, 1)
+            ) else None
             if spec_matches(registered_spec, spec, dp_slot=slot) or (
                 target["kind"] == "button"
                 and registered_spec.get("event_type") == "axis"
@@ -1160,10 +1183,11 @@ class JoystickWebSocketServer(QMainWindow):
 
         controller_side = self.controller_side(event)
         if event.type == pygame.JOYAXISMOTION:
+            axis_key = (event.instance_id, event.axis)
             out_direction = axis_motion_direction(
-                self.pre_scr_val[event.axis], event.value
+                self.pre_scr_val.get(axis_key), event.value
             )
-            self.pre_scr_val[event.axis] = event.value
+            self.pre_scr_val[axis_key] = event.value
             event_data = {
                 "type": "axis",
                 "axis": event.axis,
@@ -1173,9 +1197,9 @@ class JoystickWebSocketServer(QMainWindow):
                 "controller_side": controller_side,
                 "value_org": event.value,
             }
-            if out_direction != self.pre_scr_direction[event.axis]:
+            if out_direction != self.pre_scr_direction.get(axis_key, -1):
                 self.increment_counter(count_other=True)
-            self.pre_scr_direction[event.axis] = out_direction
+            self.pre_scr_direction[axis_key] = out_direction
         elif event.type == pygame.JOYBUTTONDOWN:
             self.increment_counter(count_key=True)
             event_data = {

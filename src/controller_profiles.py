@@ -15,7 +15,7 @@ class Controller:
         return (self.guid.casefold(), self.name)
 
 
-def automatic_selection(devices, profiles, selected, preferred=None):
+def automatic_selection(devices, profiles, selected, preferred=None, *, dp_slots=None):
     """Return (mode name, slots) or None when no registered device is present."""
     by_id = {device.instance_id: device for device in devices}
     order = [preferred, *selected, *by_id]
@@ -33,7 +33,8 @@ def automatic_selection(devices, profiles, selected, preferred=None):
             candidate_id for candidate_id, candidate in by_id.items()
             if profiles.get(candidate.profile_id) == mode
         }
-        slots = [candidate if candidate in registered else None for candidate in selected]
+        remembered = dp_slots if dp_slots is not None else selected
+        slots = [candidate if candidate in registered else None for candidate in remembered]
         candidates = [instance, *by_id]
         for eligible in (registered, {
             candidate_id for candidate_id, candidate in by_id.items()
@@ -42,7 +43,7 @@ def automatic_selection(devices, profiles, selected, preferred=None):
             for index, current in enumerate(slots):
                 if current is None:
                     slots[index] = next(
-                        (candidate for candidate in [selected[index], *candidates]
+                        (candidate for candidate in [remembered[index], *candidates]
                          if candidate in eligible and candidate not in slots),
                         None,
                     )
