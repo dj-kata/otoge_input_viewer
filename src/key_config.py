@@ -130,11 +130,31 @@ def spec_key(spec):
     )
 
 
-def spec_matches(registered_spec, event_spec):
+def same_physical_control(registered_spec, event_spec, *, dp_slot=None):
     if not registered_spec or not event_spec:
         return False
-    keys = ("controller_name", "controller_id", "event_type", "control_id")
+    keys = ("controller_name", "event_type", "control_id")
     if any(registered_spec.get(key) != event_spec.get(key) for key in keys):
+        return False
+    guid = registered_spec.get("controller_guid")
+    if guid is not None and guid != event_spec.get("controller_guid"):
+        return False
+    if dp_slot is not None:
+        # An SDL model may be shared by both slots. Instance-to-slot routing,
+        # not the transient index or remaining model count, distinguishes them.
+        return event_spec.get("controller_slot") == dp_slot
+    if guid is not None:
+        if event_spec.get("unique_model"):
+            return True
+    elif registered_spec.get("controller_name") and event_spec.get("unique_name"):
+        # Old configs have just a name + index. Preserve them across reordering
+        # only when the name unambiguously identifies a connected device.
+        return True
+    return registered_spec.get("controller_id") == event_spec.get("controller_id")
+
+
+def spec_matches(registered_spec, event_spec, *, dp_slot=None):
+    if not same_physical_control(registered_spec, event_spec, dp_slot=dp_slot):
         return False
     direction = registered_spec.get("direction")
     return direction is None or direction == event_spec.get("direction")
@@ -200,11 +220,12 @@ class CaptureLineEdit(QLineEdit):
 
 
 class KeyConfigDialog(QDialog):
-    def __init__(self, parent, settings):
+    def __init__(self, parent, settings, initial_mode=None):
         super().__init__(parent)
         self.setWindowTitle("キーイベント登録")
         self.setModal(True)
         self.settings = settings
+        self.initial_mode = initial_mode or settings.playmode.name
         self.key_config = copy.deepcopy(getattr(settings, "key_config", {}) or {})
         for mode_name in MODE_LABELS:
             self.key_config.setdefault(mode_name, {})
@@ -244,7 +265,7 @@ class KeyConfigDialog(QDialog):
         self.scroll_area.setWidget(self.grid_container)
         layout.addWidget(self.scroll_area)
 
-        cur_index = self.mode_combo.findData(self.settings.playmode.name)
+        cur_index = self.mode_combo.findData(self.initial_mode)
         if cur_index >= 0:
             self.mode_combo.setCurrentIndex(cur_index)
         self.mode_combo.currentIndexChanged.connect(self.rebuild_grid)
@@ -316,6 +337,8 @@ class KeyConfigDialog(QDialog):
         mode_name = self.current_mode_name()
         target = next((item for item in target_definitions(mode_name) if item["id"] == self.capture_target_id), None)
         spec = copy.deepcopy(spec)
+        if mode_name != "iidx_dp":
+            spec.pop("controller_slot", None)
         invert_checked = bool((self.key_config[mode_name].get(self.capture_target_id) or {}).get("invert_axis", False))
         if self.capture_target_id in self.invert_checks:
             invert_checked = self.invert_checks[self.capture_target_id].isChecked()

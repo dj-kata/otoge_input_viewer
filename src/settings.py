@@ -1,11 +1,14 @@
 # 設定用クラス及び設定ダイアログをここに書く
 import pickle, os
+from collections import Counter
 from enum import Enum
 import ipaddress
+from PySide6.QtCore import Qt
 
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -46,11 +49,20 @@ class Settings:
         self.count_log_enabled = False # 打鍵数ログ取得
         self.count_log_auto_reset = True # 打鍵数ログ有効時、起動時にカウンターを0に戻す
         self.playmode = playmode.iidx_sp
+        self.auto_controller_mode = True
+        self.controller_profiles = {}
         self.key_config = {}
         #self.log_offset = '0'
         self.table_url = ['https://stellabms.xyz/sl/table.html', 'https://mirai-yokohama.sakura.ne.jp/bms/insane_bms.html']
 
         self.load()
+        profiles = self.controller_profiles
+        self.controller_profiles = {
+            identity: mode for identity, mode in profiles.items()
+            if isinstance(identity, tuple) and len(identity) == 2
+            and all(isinstance(part, str) for part in identity)
+            and mode in playmode.get_names()
+        } if isinstance(profiles, dict) else {}
         if not hasattr(self, 'key_config') or type(self.key_config) is not dict:
             self.key_config = {}
         if not hasattr(self, 'auto_tweet_on_exit'):
@@ -115,7 +127,6 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("設定")
         self.settings = settings
-        self.result = None
         self.setModal(True)
 
         self.create_widgets()
@@ -125,7 +136,7 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self)
 
         mode_layout = QHBoxLayout()
-        mode_layout.addWidget(QLabel("playmode:"))
+        mode_layout.addWidget(QLabel("手動モード:"))
         self.playmode_group = QButtonGroup(self)
         for i in range(len(playmode.get_names())):
             radio = QRadioButton(playmode.get_names()[i])
@@ -133,6 +144,8 @@ class SettingsDialog(QDialog):
             mode_layout.addWidget(radio)
         mode_layout.addStretch()
         layout.addLayout(mode_layout)
+        self.auto_controller_mode_check = QCheckBox("登録済みコントローラーでモードを自動切替")
+        layout.addWidget(self.auto_controller_mode_check)
 
         form = QFormLayout()
         layout.addLayout(form)
@@ -188,6 +201,7 @@ class SettingsDialog(QDialog):
         self.auto_tweet_on_exit_check.setChecked(self.settings.auto_tweet_on_exit)
         self.count_log_enabled_check.setChecked(self.settings.count_log_enabled)
         self.count_log_auto_reset_check.setChecked(self.settings.count_log_auto_reset)
+        self.auto_controller_mode_check.setChecked(self.settings.auto_controller_mode)
         self.update_count_log_options()
         button = self.playmode_group.button(self.settings.playmode.value)
         if button is not None:
@@ -204,8 +218,7 @@ class SettingsDialog(QDialog):
             return False
 
     def save(self):
-        """設定値をファイルに保存
-        """
+        """入力内容を検証し、保存前の設定に反映する。"""
         try:
             port = int(self.port_entry.text())
             ln_threshold = int(self.ln_threshold.text())
@@ -233,11 +246,59 @@ class SettingsDialog(QDialog):
             self.settings.count_log_enabled = self.count_log_enabled_check.isChecked()
             self.settings.count_log_auto_reset = self.count_log_auto_reset_check.isChecked()
             self.settings.playmode = playmode(self.playmode_group.checkedId())
-            self.settings.save()
-            self.settings.write_websocket_settings()
+            self.settings.auto_controller_mode = self.auto_controller_mode_check.isChecked()
             self.accept()
         except ValueError as e:
             QMessageBox.warning(self, "入力エラー", str(e))
+
+
+class ControllerProfilesDialog(QDialog):
+    def __init__(self, parent, connected, profiles):
+        super().__init__(parent)
+        self.setWindowTitle("コントローラー登録")
+        layout = QVBoxLayout(self)
+        message = QLabel(
+            "接続したコントローラーに、使いたいモードを割り当てます。\n"
+            "同じ機種・接続方式のコントローラーは設定を共有します。"
+        )
+        message.setWordWrap(True)
+        layout.addWidget(message)
+        form = QFormLayout()
+        layout.addLayout(form)
+        self.combos = {}
+        identities = connected.keys() | profiles.keys()
+        name_counts = Counter(name for _, name in identities)
+        for identity in sorted(identities, key=lambda key: (key[1], key[0])):
+            guid, name = identity
+            label_text = name
+            if name_counts[name] > 1:
+                indices = connected.get(identity)
+                label_text += f" (ID: {', '.join(map(str, indices))})" if indices else f" ({guid})"
+            if identity not in connected:
+                label_text += "（未接続）"
+            label = QLabel(label_text)
+            label.setTextFormat(Qt.PlainText)
+            label.setToolTip(guid)
+            combo = QComboBox()
+            combo.addItem("未登録", None)
+            for label_text, mode in (("IIDX SP", "iidx_sp"), ("IIDX DP", "iidx_dp"), ("SDVX", "sdvx")):
+                combo.addItem(label_text, mode)
+            combo.setCurrentIndex(max(0, combo.findData(profiles.get(identity))))
+            self.combos[identity] = combo
+            form.addRow(label, combo)
+        if not self.combos:
+            layout.addWidget(QLabel("登録するコントローラーを接続してから開き直してください。"))
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def profiles(self):
+        return {
+            identity: combo.currentData()
+            for identity, combo in self.combos.items()
+            if combo.currentData() is not None
+        }
 
 if __name__ == '__main__':
     a = Settings()
